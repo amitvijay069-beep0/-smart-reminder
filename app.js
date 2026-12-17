@@ -53,7 +53,7 @@ async function notifyDue(r){
  alertInApp(title);
  if('Notification' in window&&Notification.permission==='granted'&&'serviceWorker' in navigator){
   try{
-   const reg=sw||await navigator.serviceWorker.ready;
+   const reg=sw||await Promise.race([navigator.serviceWorker.ready,new Promise((_,reject)=>setTimeout(()=>reject(new Error('Service worker not ready')),2000))]);
    await reg.showNotification(`🔔 ${title}`,{
     body:r.notes||'Your reminder is due',
     tag:`reminder-${r.id}-${r.dueAt.toMillis()}`,
@@ -76,7 +76,8 @@ async function checkDueReminders(){
    const key=`${firedPrefix}${user.uid}:${r.id}:${due}`;
    if(localStorage.getItem(key))continue;
    localStorage.setItem(key,String(now));
-   await notifyDue(r);
+   // Do not block the timer on browser notification delivery.
+   void notifyDue(r).catch(err=>console.warn('Alert error:',err));
    try{
     const ref=doc(db,'users',user.uid,'reminders',r.id);
     if(r.repeat&&r.repeat!=='none'){
@@ -88,8 +89,23 @@ async function checkDueReminders(){
   }
  }finally{checking=false}
 }
-setInterval(checkDueReminders,10000);
-document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')checkDueReminders()});
+// A precise one-shot timer for the next reminder, plus a safety interval.
+let nextAlarmTimer=null;
+function scheduleNextAlarm(){
+ if(nextAlarmTimer!==null)clearTimeout(nextAlarmTimer);
+ nextAlarmTimer=null;
+ if(!user||!navigator.onLine||document.visibilityState!=='visible')return;
+ const now=Date.now();
+ const future=items.filter(r=>!r.completed&&r.dueAt?.toMillis&&r.dueAt.toMillis()>now)
+   .map(r=>r.dueAt.toMillis()).sort((a,b)=>a-b);
+ if(future.length){
+  // Add a small margin so the clock has crossed the scheduled second.
+  const delay=Math.min(2147483647,Math.max(0,future[0]-now+100));
+  nextAlarmTimer=setTimeout(()=>{checkDueReminders().finally(scheduleNextAlarm)},delay);
+ }
+}
+setInterval(()=>{checkDueReminders().finally(scheduleNextAlarm)},5000);
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')checkDueReminders().finally(scheduleNextAlarm)});
 $('permission').onclick=enableNotifications;
-async function start(){if(!configured){$('connection').textContent='Setup needed';toast('Edit firebase-config.js before publishing.');return}try{const app=initializeApp(firebaseConfig);auth=getAuth(app);db=getFirestore(app);onAuthStateChanged(auth,async u=>{if(!u){try{await signInAnonymously(auth)}catch(e){toast(`Login error: ${e.message}`)}return}user=u;$('account').textContent=`This device has anonymous user ID ${u.uid.slice(0,10)}… Reminders do not sync across devices.`;if(unsubscribe)unsubscribe();unsubscribe=onSnapshot(collection(db,'users',u.uid,'reminders'),snapshot=>{items=snapshot.docs.map(d=>({id:d.id,...d.data()}));render();$('connection').textContent='Online';checkDueReminders()},err=>{toast(err.message);$('connection').textContent='Connection error'});if(await isSupported()){messaging=getMessaging(app);onMessage(messaging,payload=>alertInApp(payload.data?.title||'Reminder'));}});if('serviceWorker'in navigator)sw=await navigator.serviceWorker.register('./firebase-messaging-sw.js')}catch(e){$('connection').textContent='Setup error';toast(e.message)}}
-window.addEventListener('online',()=>{$('connection').textContent='Connecting…'});window.addEventListener('offline',()=>{$('connection').textContent='Offline';toast('Internet is required for this app.')});render();start();
+async function start(){if(!configured){$('connection').textContent='Setup needed';toast('Edit firebase-config.js before publishing.');return}try{const app=initializeApp(firebaseConfig);auth=getAuth(app);db=getFirestore(app);onAuthStateChanged(auth,async u=>{if(!u){try{await signInAnonymously(auth)}catch(e){toast(`Login error: ${e.message}`)}return}user=u;$('account').textContent=`This device has anonymous user ID ${u.uid.slice(0,10)}… Reminders do not sync across devices.`;if(unsubscribe)unsubscribe();unsubscribe=onSnapshot(collection(db,'users',u.uid,'reminders'),snapshot=>{items=snapshot.docs.map(d=>({id:d.id,...d.data()}));render();$('connection').textContent='Online';checkDueReminders().finally(scheduleNextAlarm)},err=>{toast(err.message);$('connection').textContent='Connection error'});if(await isSupported()){messaging=getMessaging(app);onMessage(messaging,payload=>alertInApp(payload.data?.title||'Reminder'));}});if('serviceWorker'in navigator)sw=await navigator.serviceWorker.register('./firebase-messaging-sw.js')}catch(e){$('connection').textContent='Setup error';toast(e.message)}}
+window.addEventListener('online',()=>{$('connection').textContent='Connecting…';checkDueReminders().finally(scheduleNextAlarm)});window.addEventListener('focus',()=>checkDueReminders().finally(scheduleNextAlarm));window.addEventListener('offline',()=>{$('connection').textContent='Offline';toast('Internet is required for this app.')});render();start();
