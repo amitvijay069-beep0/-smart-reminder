@@ -20,7 +20,76 @@ const theme=localStorage.getItem('smart-theme')||'light';document.body.dataset.t
 for(const id of ['sound','vibration']){$(id).checked=localStorage.getItem('smart-'+id)==='true';$(id).onchange=()=>localStorage.setItem('smart-'+id,$(id).checked)}
 function alertInApp(title){toast(`🔔 ${title}`);if($('vibration').checked&&navigator.vibrate)navigator.vibrate([250,100,250]);if($('sound').checked){try{const ctx=new (window.AudioContext||window.webkitAudioContext)();const o=ctx.createOscillator(),g=ctx.createGain();o.type='sine';o.frequency.value=850;g.gain.setValueAtTime(.0001,ctx.currentTime);g.gain.exponentialRampToValueAtTime(.12,ctx.currentTime+.02);g.gain.exponentialRampToValueAtTime(.0001,ctx.currentTime+.5);o.connect(g).connect(ctx.destination);o.start();o.stop(ctx.currentTime+.52);o.onended=()=>ctx.close()}catch{}}}
 $('test').onclick=()=>alertInApp('This is a test reminder');
-async function enableNotifications(){if(!user)return toast('Sign in first.');if(!('Notification'in window)||!('serviceWorker'in navigator))return toast('Notifications not supported in this browser.');try{if(!await isSupported())return toast('Firebase messaging is not supported on this browser.');const permission=await Notification.requestPermission();if(permission!=='granted')return toast('Please allow notifications in browser settings.');if(!sw)sw=await navigator.serviceWorker.register('./firebase-messaging-sw.js');messaging=messaging||getMessaging();const token=await getToken(messaging,{vapidKey,serviceWorkerRegistration:sw});if(!token)return toast('Unable to register push token.');await setDoc(doc(db,'users',user.uid,'tokens',token),{token,updatedAt:serverTimestamp()});toast('Push notifications enabled!')}catch(e){toast(`Notification setup failed: ${e.message}`)}}
+async function enableNotifications(){
+ if(!('Notification' in window)||!('serviceWorker' in navigator))return toast('System notifications are not supported here.');
+ try{
+  const permission=await Notification.requestPermission();
+  if(permission!=='granted')return toast('Allow notifications in Chrome site settings.');
+  sw=sw||await navigator.serviceWorker.register('./firebase-messaging-sw.js');
+  toast('Notifications allowed! Keep this app open for scheduled alerts.');
+  // Cloud Messaging registration is optional on the free, open-app-only version.
+  if(user&&await isSupported()){
+   try{messaging=messaging||getMessaging();const token=await getToken(messaging,{vapidKey,serviceWorkerRegistration:sw});
+    if(token)await setDoc(doc(db,'users',user.uid,'tokens',token),{token,updatedAt:serverTimestamp()});
+   }catch(err){console.warn('Optional push registration:',err)}
+  }
+ }catch(err){toast(`Notification permission error: ${err.message}`)}
+}
+// Free Spark-plan reminder timer: only operates while this page is active.
+// Store fired occurrences locally so reloading does not repeat the same alert.
+const firedPrefix='smart-reminder-fired:';
+let checking=false;
+function nextOccurrence(date,repeat){
+ const d=new Date(date);
+ if(repeat==='daily')d.setDate(d.getDate()+1);
+ else if(repeat==='weekly')d.setDate(d.getDate()+7);
+ else if(repeat==='monthly')d.setMonth(d.getMonth()+1);
+ else if(repeat==='yearly')d.setFullYear(d.getFullYear()+1);
+ else return null;
+ return d;
+}
+async function notifyDue(r){
+ const title=r.title||'Smart Reminder';
+ alertInApp(title);
+ if('Notification' in window&&Notification.permission==='granted'&&'serviceWorker' in navigator){
+  try{
+   const reg=sw||await navigator.serviceWorker.ready;
+   await reg.showNotification(`🔔 ${title}`,{
+    body:r.notes||'Your reminder is due',
+    tag:`reminder-${r.id}-${r.dueAt.toMillis()}`,
+    vibrate:$('vibration').checked?[250,100,250]:[],
+    data:{url:location.href}
+   });
+  }catch(err){console.warn('System notification unavailable:',err)}
+ }
+}
+async function checkDueReminders(){
+ if(checking||!user||!navigator.onLine||document.visibilityState!=='visible')return;
+ checking=true;
+ try{
+  const now=Date.now();
+  for(const r of items){
+   if(r.completed||!r.dueAt?.toMillis)continue;
+   const due=r.dueAt.toMillis();
+   // Don't fire very old reminders when reopening the site.
+   if(due>now||now-due>120000)continue;
+   const key=`${firedPrefix}${user.uid}:${r.id}:${due}`;
+   if(localStorage.getItem(key))continue;
+   localStorage.setItem(key,String(now));
+   await notifyDue(r);
+   try{
+    const ref=doc(db,'users',user.uid,'reminders',r.id);
+    if(r.repeat&&r.repeat!=='none'){
+     let next=new Date(due),count=0;
+     do{next=nextOccurrence(next,r.repeat);count++}while(next&&next.getTime()<=now&&count<10000);
+     if(next&&next.getTime()>now)await updateDoc(ref,{dueAt:next,updatedAt:serverTimestamp()});
+    }else await updateDoc(ref,{completed:true,updatedAt:serverTimestamp()});
+   }catch(err){console.warn('Could not update reminder after alert:',err)}
+  }
+ }finally{checking=false}
+}
+setInterval(checkDueReminders,10000);
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')checkDueReminders()});
 $('permission').onclick=enableNotifications;
-async function start(){if(!configured){$('connection').textContent='Setup needed';toast('Edit firebase-config.js before publishing.');return}try{const app=initializeApp(firebaseConfig);auth=getAuth(app);db=getFirestore(app);onAuthStateChanged(auth,async u=>{if(!u){try{await signInAnonymously(auth)}catch(e){toast(`Login error: ${e.message}`)}return}user=u;$('account').textContent=`This device has anonymous user ID ${u.uid.slice(0,10)}… Reminders do not sync across devices.`;if(unsubscribe)unsubscribe();unsubscribe=onSnapshot(collection(db,'users',u.uid,'reminders'),snapshot=>{items=snapshot.docs.map(d=>({id:d.id,...d.data()}));render();$('connection').textContent='Online'},err=>{toast(err.message);$('connection').textContent='Connection error'});if(await isSupported()){messaging=getMessaging(app);onMessage(messaging,payload=>alertInApp(payload.data?.title||'Reminder'));}});if('serviceWorker'in navigator)sw=await navigator.serviceWorker.register('./firebase-messaging-sw.js')}catch(e){$('connection').textContent='Setup error';toast(e.message)}}
+async function start(){if(!configured){$('connection').textContent='Setup needed';toast('Edit firebase-config.js before publishing.');return}try{const app=initializeApp(firebaseConfig);auth=getAuth(app);db=getFirestore(app);onAuthStateChanged(auth,async u=>{if(!u){try{await signInAnonymously(auth)}catch(e){toast(`Login error: ${e.message}`)}return}user=u;$('account').textContent=`This device has anonymous user ID ${u.uid.slice(0,10)}… Reminders do not sync across devices.`;if(unsubscribe)unsubscribe();unsubscribe=onSnapshot(collection(db,'users',u.uid,'reminders'),snapshot=>{items=snapshot.docs.map(d=>({id:d.id,...d.data()}));render();$('connection').textContent='Online';checkDueReminders()},err=>{toast(err.message);$('connection').textContent='Connection error'});if(await isSupported()){messaging=getMessaging(app);onMessage(messaging,payload=>alertInApp(payload.data?.title||'Reminder'));}});if('serviceWorker'in navigator)sw=await navigator.serviceWorker.register('./firebase-messaging-sw.js')}catch(e){$('connection').textContent='Setup error';toast(e.message)}}
 window.addEventListener('online',()=>{$('connection').textContent='Connecting…'});window.addEventListener('offline',()=>{$('connection').textContent='Offline';toast('Internet is required for this app.')});render();start();
